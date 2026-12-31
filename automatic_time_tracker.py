@@ -1,5 +1,6 @@
 import time
 import threading
+from tempfile import NamedTemporaryFile
 import tkinter as tk
 from tkinter import messagebox, simpledialog
 import os
@@ -17,6 +18,8 @@ from slack_sdk.errors import SlackApiError
 # Globale Variablen
 tasks = {}
 current_task = None
+last_tick = None
+task_lock = threading.RLock()
 running = True
 firebase = None
 db = None
@@ -47,31 +50,53 @@ def initialize_firebase():
     firebase = Firebase(firebase_config)
     db = firebase.database()
 
-# Funktion zur automatischen Aktivitätserkennung und Zeitverfolgung
+def record_elapsed(now):
+    global last_tick
+    if current_task and last_tick is not None:
+        seconds = int(now - last_tick)
+        tasks[current_task] += seconds
+        last_tick += seconds
+
+def select_task(name):
+    global current_task, last_tick
+    with task_lock:
+        if current_task != name:
+            now = time.monotonic()
+            record_elapsed(now)
+            current_task = name
+            last_tick = now
+
+def stop_tracking():
+    global running
+    with task_lock:
+        if running:
+            select_task(None)
+            running = False
+            save_tasks()
+
 def track_activities():
-    global current_task, running
-    
     while running:
-        if current_task:
-            tasks[current_task] += 1  # Simuliert 1 Sekunde Arbeit
-            print(f"Aktuelle Aufgabe: {current_task}, Zeit: {tasks[current_task]} Sekunden")
-        
-        time.sleep(1)  # Simuliert 1 Sekunde
+        with task_lock:
+            if current_task:
+                record_elapsed(time.monotonic())
+                print(f"Aktuelle Aufgabe: {current_task}, Zeit: {tasks[current_task]} Sekunden")
+        time.sleep(1)
 
 # Funktion zur manuellen Eingabe von Aufgaben
 def manual_input_task():
-    global current_task, tasks, running
+    global last_tick
     
     while running:
         print("\nMöchten Sie eine neue Aufgabe hinzufügen oder die aktuelle ändern?")
         choice = input("Geben Sie 'hinzufügen' oder 'ändern' ein (oder 'beenden' zum Beenden): ").lower()
         
         if choice == 'beenden':
-            running = False
+            stop_tracking()
             break
         elif choice == 'hinzufügen':
             new_task_name = input("Geben Sie den Namen der neuen Aufgabe ein: ")
-            tasks[new_task_name] = 0
+            with task_lock:
+                tasks.setdefault(new_task_name, 0)
             print(f"Neue Aufgabe '{new_task_name}' hinzugefügt.")
             save_tasks()
         elif choice == 'ändern':
@@ -84,20 +109,29 @@ def manual_input_task():
                 if idx >= 0 and idx < len(tasks):
                     selected_task = list(tasks.keys())[idx]
                     new_time = int(input(f"Geben Sie die neue Zeit für '{selected_task}' ein (in Sekunden): "))
-                    tasks[selected_task] = new_time
+                    with task_lock:
+                        tasks[selected_task] = new_time
+                        if current_task == selected_task:
+                            last_tick = time.monotonic()
                     print(f"Aufgabe '{selected_task}' geändert. Neue Zeit: {new_time} Sekunden")
                     save_tasks()
                 else:
                     print("Ungültige Auswahl.")
             except ValueError:
                 print("Ungültige Eingabe. Bitte geben Sie eine Nummer ein.")
-    
-    save_tasks()
 
 # Funktion zur Speicherung der Aufgaben in einer JSON-Datei
 def save_tasks():
-    with open(data_file, 'w') as f:
-        json.dump(tasks, f, indent=4)
+    with task_lock:
+        temporary = None
+        try:
+            with NamedTemporaryFile('w', dir=os.path.dirname(os.path.abspath(data_file)), delete=False) as f:
+                temporary = f.name
+                json.dump(tasks, f, indent=4)
+            os.replace(temporary, data_file)
+        finally:
+            if temporary and os.path.exists(temporary):
+                os.unlink(temporary)
 
 # Funktion zur Aktivitätserkennung mit OpenCV
 def activity_recognition():
@@ -133,20 +167,23 @@ def display_realtime_dashboard():
     current_task_label.pack()
     
     def update_task_label():
-        while running:
-            if current_task:
-                current_task_label.config(text=f"Aktuelle Aufgabe: {current_task}, Zeit: {tasks[current_task]} Sekunden")
-            time.sleep(1)
-    
-    update_thread = threading.Thread(target=update_task_label)
-    update_thread.start()
+        if not running:
+            root.destroy()
+            return
+        with task_lock:
+            name = current_task
+            seconds = tasks.get(name, 0)
+        if name:
+            current_task_label.config(text=f"Aktuelle Aufgabe: {name}, Zeit: {seconds} Sekunden")
+        root.after(1000, update_task_label)
+
+    root.after(0, update_task_label)
     
     def on_task_selection(event):
-        nonlocal current_task
         selection = event.widget.curselection()
         if selection:
             index = selection[0]
-            current_task = event.widget.get(index)
+            select_task(event.widget.get(index))
             messagebox.showinfo("Aufgabe ausgewählt", f"Aktuelle Aufgabe ist jetzt: {current_task}")
     
     task_listbox = tk.Listbox(root)
@@ -157,8 +194,9 @@ def display_realtime_dashboard():
     
     def add_task():
         new_task_name = simpledialog.askstring("Neue Aufgabe hinzufügen", "Geben Sie den Namen der neuen Aufgabe ein:")
-        if new_task_name:
-            tasks[new_task_name] = 0
+        if new_task_name and new_task_name not in tasks:
+            with task_lock:
+                tasks.setdefault(new_task_name, 0)
             task_listbox.insert(tk.END, new_task_name)
             save_tasks()
             messagebox.showinfo("Aufgabe hinzugefügt", f"Neue Aufgabe '{new_task_name}' hinzugefügt.")
@@ -167,9 +205,8 @@ def display_realtime_dashboard():
     add_task_button.pack(pady=10)
     
     def quit_tracker():
-        global running
-        running = False
-        root.quit()
+        stop_tracking()
+        root.destroy()
     
     root.protocol("WM_DELETE_WINDOW", quit_tracker)
     root.mainloop()
@@ -227,7 +264,7 @@ def main():
     
     # Starte Threads für automatische Aktivitätserkennung, manuelle Eingabe, GUI-Dashboard und Cloud-Upload
     auto_track_thread = threading.Thread(target=track_activities)
-    manual_input_thread = threading.Thread(target=manual_input_task)
+    manual_input_thread = threading.Thread(target=manual_input_task, daemon=True)
     gui_thread = threading.Thread(target=display_realtime_dashboard)
     activity_recognition_thread = threading.Thread(target=activity_recognition)
     upload_thread = threading.Thread(target=upload_to_firebase)
@@ -240,7 +277,6 @@ def main():
     
     # Warte auf Beendigung der Threads (eigentliches Programmende)
     auto_track_thread.join()
-    manual_input_thread.join()
     gui_thread.join()
     activity_recognition_thread.join()
     upload_thread.join()
